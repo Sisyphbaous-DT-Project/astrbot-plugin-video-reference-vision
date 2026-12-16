@@ -180,6 +180,8 @@ def _x_video_url(post: dict, status_id: str) -> str | None:
         or not isinstance(media[0], dict) or media[0].get("type") != "video"
     ):
         return None
+    if media[0].get("source_status_id_str", status_id) != status_id:
+        return None
     availability = media[0].get("ext_media_availability")
     video = media[0].get("video_info")
     if not isinstance(availability, dict) or availability.get("status") != "Available":
@@ -1370,7 +1372,14 @@ class Main(Star):
         if cached.videos[0].get("kind") != "x_status":
             return None
         status_id = cached.videos[0].get("status_id")
-        if replies[0].chain and _x_status_id(replies[0].chain) != status_id:
+        reply = replies[0]
+        sender_id = str(reply.sender_id or "").strip()
+        if sender_id not in ("", "0") and sender_id != cached.sender_id:
+            return None
+        if reply.chain and _x_status_id(reply.chain) != status_id:
+            return None
+        quoted_text = (reply.message_str or "").strip()
+        if quoted_text and _x_status_id([Plain(quoted_text)]) != status_id:
             return None
         return status_id
 
@@ -1414,10 +1423,7 @@ class Main(Star):
                 user_question=self._extract_user_question(event, req),
             )
             if caption_result.summary_text:
-                logger.info(
-                    "video-reference-vision: 视频转述结果：%s",
-                    caption_result.summary_text,
-                )
+                logger.info("video-reference-vision: 视频转述完成")
                 self._cache_caption_context(event, caption_result.summary_text)
                 await self._rewrite_request_with_caption_text(
                     req,
@@ -1909,6 +1915,7 @@ class Main(Star):
                 check=True,
                 capture_output=True,
                 text=True,
+                timeout=20,
             )
         except Exception:
             return MediaProbeInfo()
@@ -1974,7 +1981,7 @@ class Main(Star):
                 command.extend(["-frames:v", str(plan.frame_limit)])
             command.extend(["-q:v", "5"])
             command.append(output_pattern)
-            subprocess.run(command, check=True, capture_output=True, text=True)
+            subprocess.run(command, check=True, capture_output=True, text=True, timeout=120)
             frame_files = sorted(glob.glob(os.path.join(tmp_dir, "frame_*.jpg")))
             frame_refs = [
                 _file_to_data_url(path, mime_hint="image/jpeg") for path in frame_files
@@ -2260,10 +2267,26 @@ class Main(Star):
             return refs
 
         try:
-            frame_refs = await asyncio.to_thread(
-                self._extract_frame_data_urls_sync,
-                local_path=local_path,
+            # Cancelling an executor await does not stop ffmpeg. Drain the real
+            # worker before releasing the input file or its admission slot.
+            import contextvars
+
+            worker = asyncio.get_running_loop().run_in_executor(
+                None, contextvars.copy_context().run,
+                lambda: self._extract_frame_data_urls_sync(local_path=local_path),
             )
+            cancelled = None
+            while not worker.done():
+                try:
+                    # wait() leaves the worker intact even on repeated cancellation.
+                    await asyncio.wait((worker,))
+                except asyncio.CancelledError as exc:
+                    cancelled = exc
+            if cancelled is not None:
+                if not worker.cancelled():
+                    worker.exception()  # Observe any failure without losing cancellation.
+                raise cancelled
+            frame_refs = worker.result()
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "video-reference-vision: 抽帧失败：%s",
@@ -2767,8 +2790,6 @@ class Main(Star):
                 normalized_parts.append(VideoURLPart.model_validate(part))
             else:
                 normalized_parts.append(part)
-        req.image_urls = []
-        req.audio_urls = []
         req.extra_user_content_parts = extra_parts + normalized_parts
 
     async def _rewrite_request_with_caption_text(
@@ -2780,6 +2801,4 @@ class Main(Star):
         if bool(self.config.get("remove_default_video_text", True)):
             extra_parts = _remove_video_attachment_text_from_extra_parts(extra_parts)
         extra_parts.append(TextPart(text=f"[引用视频内容转述]\n{caption_text}"))
-        req.image_urls = []
-        req.audio_urls = []
         req.extra_user_content_parts = extra_parts
