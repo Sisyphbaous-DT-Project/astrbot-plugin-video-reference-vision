@@ -22,6 +22,12 @@
     "hint": "引用视频只有资源 ID 或文件名时，尝试通过 OneBot/NapCat 的 `get_msg` 和 `get_file` 回查真实视频地址。",
     "default": true
   },
+  "enable_quoted_x_video": {
+    "type": "bool",
+    "description": "解析被引用的公开 X 视频",
+    "hint": "仅对本会话已缓存的单条 X/Twitter 状态链接生效。引用并附文字时匿名读取公开 MP4（最多 128 MiB），使用现有转述、抽帧或原生视频策略。",
+    "default": false
+  },
   "prefer_public_url": {
     "type": "bool",
     "description": "公网链接优先直传",

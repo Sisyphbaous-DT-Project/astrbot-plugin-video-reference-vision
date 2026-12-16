@@ -3,6 +3,8 @@
 import asyncio
 import base64
 import glob
+import io
+import ipaddress
 import json
 import math
 import mimetypes
@@ -22,12 +24,13 @@ from typing import Any
 from urllib.parse import urlparse
 import uuid
 
+import aiohttp
 from openai import BaseModel as OpenAIBaseModel
 from pydantic import BaseModel
 
 from astrbot import logger
 from astrbot.api.event import AstrMessageEvent, filter
-from astrbot.api.message_components import Image, Reply, Video
+from astrbot.api.message_components import Image, Plain, Reply, Video
 from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star
 from astrbot.core.agent.message import ContentPart, ImageURLPart, TextPart
@@ -64,6 +67,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "enabled": True,
     "mode": "auto",  # auto | force | off
     "enable_onebot_media_resolver": True,
+    "enable_quoted_x_video": False,
     "prefer_public_url": True,
     "max_base64_mb": 20,
     "fallback_behavior": "keep_text",  # keep_text | silent
@@ -133,6 +137,132 @@ def _normalized_message_id(value: Any) -> str:
 
 def _is_http_url(url: str) -> bool:
     return url.startswith("http://") or url.startswith("https://")
+
+
+# The chat link is never fetched directly. Only a numeric status ID is retained.
+_X_STATUS = re.compile(
+    r"https://(?:(?:www\.)?(?:x|twitter)\.com|mobile\.twitter\.com)/"
+    r"(?:[a-z0-9_]{1,15}|i/web)/status/([1-9][0-9]{0,19})(?:/video/1)?/?"
+    r"(?:\?[^\s#\\]*)?", re.ASCII | re.IGNORECASE,
+)
+_X_MP4 = re.compile(
+    r"https://video\.twimg\.com/(?:amplify_video|ext_tw_video|tweet_video)/"
+    r"[0-9]+/vid/(?:avc1/)?([0-9]{2,4})x([0-9]{2,4})/[\w-]+\.mp4(?:\?[^\s#\\]*)?",
+    re.ASCII,
+)
+_X_MAX_BYTES = 128 * 1024 * 1024
+
+
+def _x_status_id(chain: list[Any]) -> str | None:
+    if len(chain) != 1 or not isinstance(chain[0], Plain):
+        return None
+    text = chain[0].text.strip()
+    if len(text) > 2048 or not text.isprintable():
+        return None
+    match = _X_STATUS.fullmatch(text)
+    return match[1] if match else None
+
+
+def _x_video_url(post: dict, status_id: str) -> str | None:
+    """Choose one MP4 from the post itself, never a nested or quoted post."""
+    if not isinstance(post, dict) or not isinstance(post.get("user"), dict):
+        return None
+    media = post.get("mediaDetails")
+    if (
+        post.get("__typename") != "Tweet"
+        or post.get("id_str") != status_id
+        or post.get("possibly_sensitive") is not False
+        or not post["user"].get("screen_name")
+        or post["user"].get("protected")
+        or post.get("isStaleEdit")
+        or post.get("limitedActionResults")
+        or not isinstance(media, list) or len(media) != 1
+        or not isinstance(media[0], dict) or media[0].get("type") != "video"
+    ):
+        return None
+    availability = media[0].get("ext_media_availability")
+    video = media[0].get("video_info")
+    if not isinstance(availability, dict) or availability.get("status") != "Available":
+        return None
+    if not isinstance(video, dict) or not isinstance(video.get("variants"), list):
+        return None
+    duration = video.get("duration_millis")
+    if type(duration) is not int or not 0 < duration <= 1_800_000:
+        return None
+    choices = []
+    for variant in video["variants"]:
+        if not isinstance(variant, dict) or variant.get("content_type") != "video/mp4":
+            continue
+        url = variant.get("url")
+        if not isinstance(url, str) or not url.isprintable() or len(url) > 4096:
+            continue
+        if match := _X_MP4.fullmatch(url):
+            width, height = map(int, match.groups())
+            if 0 < min(width, height) <= 720 and max(width, height) <= 1920:
+                choices.append((width * height, url))
+    return max(choices)[1] if choices else None
+
+
+class _PublicResolver(aiohttp.ThreadedResolver):
+    async def resolve(self, host, port=0, family=socket.AF_INET):
+        # Check the addresses actually passed to the connector, not a separate lookup.
+        entries = await super().resolve(host + ".", port, family)
+        for entry in entries:
+            address = ipaddress.ip_address(entry["host"])
+            if not address.is_global or address.is_multicast or address.is_reserved:
+                raise OSError("non-public media endpoint")
+            entry["hostname"] = host
+        return entries
+
+
+async def _read_x_resource(client, url, mime, limit, stream):
+    async with client.get(url, allow_redirects=False) as response:
+        size = response.content_length
+        if (
+            response.status != 200 or response.content_type != mime
+            or response.headers.get("Content-Encoding", "identity").lower() != "identity"
+            or (size is not None and size > limit)
+        ):
+            raise ValueError("unexpected X response")
+        count = 0
+        async for chunk in response.content.iter_chunked(65536):
+            count += len(chunk)
+            if count > limit:
+                raise ValueError("oversize X response")
+            stream.write(chunk)
+        if not count or (size is not None and count != size):
+            raise ValueError("incomplete X response")
+
+
+async def _download_x_video(status_id: str, target: Path) -> bool:
+    endpoint = "https://cdn.syndication.twimg.com/tweet-result"
+    resolver = _PublicResolver()
+    try:
+        async with aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(resolver=resolver, family=socket.AF_INET),
+            cookie_jar=aiohttp.DummyCookieJar(), trust_env=False, auto_decompress=False,
+            headers={"Accept-Encoding": "identity"},
+            timeout=aiohttp.ClientTimeout(total=40, connect=6, sock_read=8),
+        ) as client:
+            metadata = io.BytesIO()
+            await _read_x_resource(
+                client, f"{endpoint}?id={status_id}&lang=en&token=a",
+                "application/json", 768 * 1024, metadata,
+            )
+            url = _x_video_url(json.loads(metadata.getvalue()), status_id)
+            if not url:
+                return False
+            with target.open("x+b") as stream:
+                await _read_x_resource(client, url, "video/mp4", _X_MAX_BYTES, stream)
+                stream.seek(0)
+                header = stream.read(12)
+                return len(header) == 12 and header[4:8] == b"ftyp"
+    except (aiohttp.ClientError, OSError, ValueError, RecursionError):
+        # Do not log response bodies or media URLs (which can contain signed queries).
+        logger.warning("video-reference-vision: 无法匿名读取引用的 X 视频")
+        return False
+    finally:
+        await resolver.close()
 
 
 def _provider_api_base(provider: Any) -> str:
@@ -944,6 +1074,7 @@ class Main(Star):
             self._ensure_config_defaults(config)
             merged.update(config)
         self.config = merged
+        self._x_slots = asyncio.Semaphore(2)
         self.video_cache = VideoMessageCache(
             ttl_seconds=int(self.config.get("cache_ttl_seconds", 7200)),
             max_entries=int(self.config.get("cache_max_entries", 500)),
@@ -1112,7 +1243,10 @@ class Main(Star):
             list(getattr(msg_obj, "message", None) or []),
             self.config,
         )
-        if not media:
+        status_id = None
+        if not media and self.config.get("enable_quoted_x_video") is True:
+            status_id = _x_status_id(list(getattr(msg_obj, "message", None) or []))
+        if not media and not status_id:
             return
 
         max_videos = max(1, int(self.config.get("max_videos_per_message", 3)))
@@ -1137,6 +1271,8 @@ class Main(Star):
             serialized_videos.append(entry)
             seen_refs.add(dedupe_key)
 
+        if status_id and not serialized_videos:
+            serialized_videos.append({"kind": "x_status", "status_id": status_id})
         if not serialized_videos:
             return
 
@@ -1196,6 +1332,15 @@ class Main(Star):
 
         reply_id = self._find_reply_id(event)
         quoted_media = self._extract_quoted_media(event, req=req)
+        if not quoted_media and (status_id := self._quoted_x_status(event, reply_id)):
+            # Bound temporary files through captioning too, not just the HTTP transfer.
+            if self._x_slots.locked():
+                return
+            async with self._x_slots:
+                await self._inject_x_video(
+                    event, req, status_id, mode, current_provider, current_strategy,
+                )
+            return
         quoted_media = await self._resolve_unusable_media_with_onebot(
             event,
             quoted_media,
@@ -1204,6 +1349,53 @@ class Main(Star):
         if not quoted_media:
             return
 
+        await self._inject_resolved_media(
+            event, req, quoted_media, mode, current_provider, current_strategy,
+        )
+
+    def _quoted_x_status(self, event: AstrMessageEvent, reply_id: str) -> str | None:
+        if not reply_id or self.config.get("enable_quoted_x_video") is not True:
+            return None
+        chain = list(event.message_obj.message or [])
+        replies = [part for part in chain if isinstance(part, Reply)]
+        if len(replies) != 1 or not any(
+            isinstance(part, Plain) and part.text.strip() for part in chain
+        ):
+            return None
+        cached = self.video_cache.get(
+            session_id=event.unified_msg_origin, message_id=reply_id,
+        )
+        if not cached or len(cached.videos) != 1:
+            return None
+        if cached.videos[0].get("kind") != "x_status":
+            return None
+        status_id = cached.videos[0].get("status_id")
+        if replies[0].chain and _x_status_id(replies[0].chain) != status_id:
+            return None
+        return status_id
+
+    async def _inject_x_video(
+        self, event: AstrMessageEvent, req: ProviderRequest,
+        status_id: str, mode: str, current_provider: Any, current_strategy: str | None,
+    ) -> None:
+        try:
+            directory = tempfile.TemporaryDirectory()
+        except OSError:
+            logger.warning("video-reference-vision: 无法创建 X 视频临时目录")
+            return
+        with directory as folder:
+            target = Path(folder) / "video.mp4"
+            if await _download_x_video(status_id, target):
+                await self._inject_resolved_media(
+                    event, req, [Video.fromFileSystem(str(target))],
+                    mode, current_provider, current_strategy,
+                )
+
+    async def _inject_resolved_media(
+        self, event: AstrMessageEvent, req: ProviderRequest,
+        quoted_media: list[SupportedMedia], mode: str,
+        current_provider: Any, current_strategy: str | None,
+    ) -> None:
         max_videos = max(1, int(self.config.get("max_videos_per_request", 1)))
         quoted_media = quoted_media[:max_videos]
 
