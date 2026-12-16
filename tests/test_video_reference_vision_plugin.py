@@ -1,7 +1,11 @@
 ﻿from __future__ import annotations
 
+import asyncio
 import importlib.util
+import io
+import json
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -9,7 +13,7 @@ from unittest.mock import patch
 import pytest
 
 from astrbot.core.agent.message import TextPart
-from astrbot.core.message.components import Reply, Video
+from astrbot.core.message.components import Plain, Reply, Video
 from astrbot.core.provider.entities import ProviderRequest
 
 
@@ -1366,10 +1370,7 @@ async def test_video_caption_provider_rewrites_request_as_text_summary(tmp_path:
         for part in rewritten
     )
     assert not any(part.get("type") == "video_url" for part in rewritten)
-    mock_logger_info.assert_any_call(
-        "video-reference-vision: 视频转述结果：%s",
-        "视频里有人在演示插件配置页面。",
-    )
+    assert "视频里有人在演示插件配置页面。" not in str(mock_logger_info.call_args_list)
     mock_logger_info.assert_any_call(
         "video-reference-vision: %s API 实际 token 用量%s：输入=%s，输出=%s，总计=%s，缓存输入=%s",
         "视频转述",
@@ -1702,3 +1703,272 @@ def test_global_llm_metadata_is_used_for_strategy_detection():
         )
 
     assert strategy == "generic"
+
+
+X_LINK = "https://x.com/example/status/123?s=20"
+X_MP4 = "https://video.twimg.com/ext_tw_video/123/vid/avc1/1280x720/sample.mp4"
+
+
+def _x_post():
+    return {
+        "__typename": "Tweet",
+        "id_str": "123",
+        "possibly_sensitive": False,
+        "user": {"screen_name": "example"},
+        "mediaDetails": [{
+            "type": "video",
+            "ext_media_availability": {"status": "Available"},
+            "video_info": {
+                "duration_millis": 12000,
+                "variants": [{"content_type": "video/mp4", "url": X_MP4}],
+            },
+        }],
+    }
+
+
+@pytest.mark.parametrize("link", [
+    X_LINK.replace("https:", "http:"), X_LINK.replace("x.com", "x.com.invalid"),
+    X_LINK.replace("x.com", "name@x.com"), X_LINK.replace("x.com", "x.com:443"),
+    X_LINK.replace("?s=20", "/video/2"), X_LINK + " " + X_LINK, "text " + X_LINK,
+])
+def test_x_status_requires_single_https_link(link):
+    assert plugin_module._x_status_id([Plain(link)]) is None
+
+
+def test_x_status_is_public_and_unambiguous():
+    choose = plugin_module._x_video_url
+    post = _x_post()
+    media = post["mediaDetails"][0]
+    assert choose(post, "123") == X_MP4
+    assert choose(post, "124") is None
+    for change in (
+        {"possibly_sensitive": True}, {"possibly_sensitive": None},
+        {"user": {"protected": True}}, {"isStaleEdit": True},
+        {"limitedActionResults": [1]}, {"mediaDetails": [media, media]},
+        {"mediaDetails": [], "quoted_tweet": post}, {"mediaDetails": [None]},
+    ):
+        assert choose({**post, **change}, "123") is None
+    video = media["video_info"]
+    for url in (
+        X_MP4.replace(".com/", ".com.invalid/"), X_MP4.replace("https:", "http:"),
+        X_MP4.replace("1280x720", "3840x2160"), X_MP4 + "/../other.mp4",
+    ):
+        video["variants"][0]["url"] = url
+        assert choose(post, "123") is None
+    video["variants"][0]["url"] = X_MP4
+    video["duration_millis"] = 1_800_001
+    assert choose(post, "123") is None
+
+
+@pytest.mark.asyncio
+async def test_x_quote_requires_cached_source_and_question():
+    plugin = Main(DummyContext(DummyProvider({})), config={})
+    source = make_event(session_id="s", message_id="a", message_chain=[Plain(X_LINK)])
+    reply = Reply(id="a", chain=[Plain(X_LINK)])
+    event = make_event(session_id="s", message_id="b", message_chain=[reply, Plain("?")])
+    await plugin.capture_video_message(source)
+    plugin.config["enable_quoted_x_video"] = True
+    assert plugin._quoted_x_status(event, "a") is None  # No record while disabled.
+    await plugin.capture_video_message(source)
+    assert plugin._quoted_x_status(event, "a") == "123"
+    event.message_obj.message = [Reply(id="a", sender_id="u1", message_str=X_LINK), Plain("?")]
+    assert plugin._quoted_x_status(event, "a") == "123"
+    event.unified_msg_origin = "elsewhere"
+    assert plugin._quoted_x_status(event, "a") is None
+    event.unified_msg_origin = "s"
+    event.message_obj.message = [reply]
+    assert plugin._quoted_x_status(event, "a") is None
+    event.message_obj.message = [Reply(id="a", chain=[Plain("other")]), Plain("?")]
+    assert plugin._quoted_x_status(event, "a") is None
+    event.message_obj.message = [reply, Plain("?")]
+    with patch.object(plugin_module.time, "time", return_value=10**12):
+        assert plugin._quoted_x_status(event, "a") is None
+
+
+class XResponse:
+    def __init__(self, data, mime):
+        self.status, self.content_type, self.headers = 200, mime, {}
+        self.content_length = len(data)
+        self.data, self.content = data, self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        pass
+
+    async def iter_chunked(self, size):
+        yield self.data[:3]
+        yield self.data[3:]
+
+
+@pytest.mark.asyncio
+async def test_x_quote_uses_local_frame_fallback_and_cleans_up():
+    provider = DummyProvider({"id": "chat", "model": "qwen-vl-max"})
+    plugin = Main(DummyContext(provider), config={"enable_quoted_x_video": True, "mode": "force"})
+    source = make_event(session_id="s", message_id="a", message_chain=[Plain(X_LINK)])
+    event = make_event(session_id="s", message_id="b", message_chain=[Reply(id="a", chain=[]), Plain("?")])
+    req = ProviderRequest(prompt="?")
+    files = []
+
+    async def frames(item):
+        files.append(Path(item.path))
+        assert files[0].read_bytes() == b"\x00\x00\x00\x18ftypmp42"
+        return ["data:image/jpeg;base64,AAAA"]
+
+    responses = [
+        XResponse(json.dumps(_x_post()).encode(), "application/json"),
+        XResponse(b"\x00\x00\x00\x18ftypmp42", "video/mp4"),
+    ]
+    with (
+        patch.object(plugin_module.aiohttp.ClientSession, "get", side_effect=responses) as get,
+        patch.object(plugin, "_extract_frame_data_urls", frames),
+        patch.object(provider, "text_chat", side_effect=[
+            RuntimeError("No endpoints found that support input video"),
+            SimpleNamespace(completion_text="frame summary"),
+        ]),
+    ):
+        await plugin.capture_video_message(source)
+        get.assert_not_called()
+        await plugin.inject_quoted_video(event, req)
+    assert get.call_count == 2
+    assert all(c.kwargs["allow_redirects"] is False for c in get.call_args_list)
+    assert "?id=123&" in get.call_args_list[0].args[0]
+    assert get.call_args_list[1].args[0] == X_MP4
+    assert not files[0].exists()
+    assert "frame summary" in str(await _assembled_content(req))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,size,limit", [(302, 4, 10), (200, 5, 10), (200, None, 3)])
+async def test_x_resource_rejects_redirect_short_and_oversize(status, size, limit):
+    response = XResponse(b"data", "video/mp4")
+    response.status, response.content_length = status, size
+    client = SimpleNamespace(get=lambda *args, **kwargs: response)
+    with pytest.raises(ValueError):
+        await plugin_module._read_x_resource(client, X_MP4, "video/mp4", limit, io.BytesIO())
+
+
+@pytest.mark.asyncio
+async def test_x_resolver_rejects_mixed_dns_answers():
+    resolver = plugin_module._PublicResolver()
+    try:
+        with patch.object(
+            plugin_module.aiohttp.ThreadedResolver, "resolve",
+            return_value=[{"host": "8.8.8.8"}, {"host": "127.0.0.1"}],
+        ), pytest.raises(OSError):
+            await resolver.resolve("video.twimg.com", 443)
+    finally:
+        await resolver.close()
+
+
+@pytest.mark.asyncio
+async def test_x_unavailable_keeps_text_and_tools_without_retry():
+    provider = DummyProvider({"id": "chat"})
+    plugin = Main(DummyContext(provider), config={"enable_quoted_x_video": True})
+    source = make_event(session_id="s", message_id="a", message_chain=[Plain(X_LINK)])
+    event = make_event(session_id="s", message_id="b", message_chain=[Reply(id="a", chain=[]), Plain("?")])
+    req = ProviderRequest(prompt="?")
+    tools = req.func_tool = SimpleNamespace(tools=[])
+    await plugin.capture_video_message(source)
+    with patch.object(plugin_module, "_download_x_video", return_value=False) as download:
+        async with plugin._x_slots, plugin._x_slots:
+            await plugin.inject_quoted_video(event, req)
+        download.assert_not_called()
+        await plugin.inject_quoted_video(event, req)
+        download.assert_awaited_once()
+    assert req.prompt == "?" and req.func_tool is tools
+    assert not provider.calls and not event.stopped
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fields", [
+    {"message_str": "https://x.com/example/status/456"},
+    {"message_str": "not a status"},
+    {"sender_id": "another"},
+    {"message_str": X_LINK, "sender_id": "another"},
+    {"chain": [Plain(X_LINK)], "message_str": "different"},
+    {"chain": [Plain(X_LINK)], "sender_id": "another"},
+])
+async def test_x_conflicting_reply_never_downloads(fields):
+    plugin = Main(DummyContext(DummyProvider({})), config={"enable_quoted_x_video": True})
+    source = make_event(session_id="s", message_id="a", message_chain=[Plain(X_LINK)])
+    await plugin.capture_video_message(source)
+    reply = Reply(id="a", **fields)
+    event = make_event(session_id="s", message_id="b", message_chain=[reply, Plain("?")])
+    with patch.object(plugin_module, "_download_x_video", return_value=False) as download:
+        await plugin.inject_quoted_video(event, ProviderRequest(prompt="?"))
+    download.assert_not_called()
+
+
+def test_x_rejects_video_from_other_status():
+    post = _x_post()
+    media = post["mediaDetails"][0]
+    media["source_status_id_str"] = "123"
+    assert plugin_module._x_video_url(post, "123") == X_MP4
+    for invalid in ("456", "", None, 123):
+        media["source_status_id_str"] = invalid
+        assert plugin_module._x_video_url(post, "123") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caption", [True, False])
+async def test_video_rewrite_keeps_question_attachments(caption):
+    plugin = Main(DummyContext(DummyProvider({})), config={})
+    req = ProviderRequest(prompt="?", image_urls=["image"], audio_urls=["audio"])
+    if caption:
+        await plugin._rewrite_request_with_caption_text(req, "caption")
+    else:
+        await plugin._rewrite_request_with_video_parts(
+            req, [{"type": "video_url", "video_url": {"url": X_MP4}}],
+        )
+    assert req.image_urls == ["image"] and req.audio_urls == ["audio"]
+    assert req.extra_user_content_parts
+
+
+@pytest.mark.asyncio
+async def test_cancelled_x_frame_workers_keep_files_and_slots_until_exit():
+    plugin = Main(DummyContext(DummyProvider({"id": "chat"})), config={"enable_quoted_x_video": True})
+    source = make_event(session_id="s", message_id="a", message_chain=[Plain(X_LINK)])
+    await plugin.capture_video_message(source)
+    release = threading.Event()
+    both_started = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    paths = []
+
+    def extract(*, local_path):
+        paths.append(Path(local_path))
+        if len(paths) == 2:
+            loop.call_soon_threadsafe(both_started.set)
+        release.wait(5)
+        return []
+
+    async def download(status_id, path):
+        path.write_bytes(b"fixture")
+        return True
+
+    async def request():
+        event = make_event(session_id="s", message_id="b", message_chain=[Reply(id="a"), Plain("?")])
+        await plugin.inject_quoted_video(event, ProviderRequest(prompt="?"))
+
+    with (
+        patch.object(plugin_module, "_download_x_video", side_effect=download) as fetch,
+        patch.object(plugin, "_extract_frame_data_urls_sync", extract),
+    ):
+        tasks = [asyncio.create_task(request()) for _ in range(2)]
+        try:
+            await asyncio.wait_for(both_started.wait(), 3)
+            for _ in range(2):
+                for task in tasks:
+                    task.cancel()
+                await asyncio.sleep(0)
+            assert plugin._x_slots.locked()
+            assert all(p.exists() for p in paths)
+            await request()
+            assert fetch.await_count == 2
+        finally:
+            release.set()
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+        assert all(isinstance(result, asyncio.CancelledError) for result in results)
+        assert all(not p.exists() for p in paths)
+        assert not plugin._x_slots.locked()
